@@ -9,7 +9,7 @@ import {once} from 'node:events';
 import {executable,verifyRuntime} from '../network/runtime.mts';
 import {startNative,fundOnce} from './devnet.mts';
 import {NativeGateway,NativeReader} from '../sdk/native.ts';
-import {generateFastWallet,signTransfers04} from '../sdk/index.mjs';
+import {generateFastWallet,signTransfers04,signTx} from '../sdk/index.mjs';
 
 async function check(seats:number){
   const temp=mkdtempDisposableSync(join(tmpdir(),'oth-relay-'));
@@ -70,7 +70,39 @@ async function check(seats:number){
       await assert.rejects(gw.submitVerified(before,rows),/Stale/);
       assert.equal((await (await rpc(port,write,[result.head.tip,rows])).json()).error.code,-32004);
       for(let i=0;i<seats;i++)assert.equal((await new NativeReader(genesis,rpcPort+i).head()).tip,result.head.tip);
-      console.log(JSON.stringify({seats,verified:rows.length,height:result.head.height,readOnly:true,wrongNetwork:true,tampered:4,replay:true}));
+      const extra=generateFastWallet().address;
+      const multi=signTx(sender,33,{type:'multiTransfer',network,payments:[{to,amount:11},{to:extra,amount:13}],memo:'native batch'});
+      const stake=signTx(sender,34,{type:'stake',network,validator:1,amount:1000});
+      const mixed=[multi,stake];
+      const actions='oth_submitActions';
+      // The reader remains read-only. The original SDK and the original
+      // gateway RPC both reject the exact signed batch accepted below.
+      await assert.rejects(gw.submitVerified(result.head,mixed),/Suite 04 transfer/);
+      assert.equal((await (await rpc(port,write,[result.head.tip,mixed])).json()).error.code,-32602);
+      assert.equal((await (await rpc(readerPort,actions,[])).json()).error.code,-32601);
+      assert.equal((await rpc(readerPort,actions,[result.head.tip,mixed])).status,413);
+      const unsupported=signTx(sender,33,{type:'limit',network,amount:1000});
+      assert.equal((await (await rpc(port,actions,[result.head.tip,[unsupported]])).json()).error.code,-32602);
+      for(const bad of [unsupported,{...stake,action:{...stake.action,privateKey:'invalid'}},
+        {...multi,action:{...multi.action,payments:[{to,amount:2},{to,amount:3}]}},
+        {...multi,action:{...multi.action,payments:[{to,amount:1,unexpected:1}]}},
+        {...stake,action:{...stake.action,validator:seats+1}}]){
+        await assert.rejects(gw.submitActions(result.head,[bad]),/Suite 04 action/);
+      }
+      assert.deepEqual(await reader.head(),result.head);
+      const next=await gw.submitActions(result.head,mixed);
+      assert.deepEqual(next.ids,mixed.map(tx=>tx.id));
+      assert.equal(next.head.height,result.head.height+1);
+      assert.equal(next.previousTip,result.head.tip);
+      assert.equal((await reader.account(to)).account.balance,32011);
+      assert.equal((await reader.account(extra)).account.balance,13);
+      assert.equal((await reader.account(sender.address)).account.staked,1000);
+      for(const id of next.ids)assert.equal((await reader.receiptSummary(id)).status,'finalized');
+      await assert.rejects(gw.submitActions(result.head,mixed),/Stale/);
+      assert.equal((await (await rpc(port,actions,[next.head.tip,mixed])).json()).error.code,-32004);
+      for(let i=0;i<seats;i++)assert.equal((await new NativeReader(genesis,rpcPort+i).head()).tip,next.head.tip);
+      console.log(JSON.stringify({seats,verified:rows.length,actions:mixed.length,height:next.head.height,
+        readOnly:true,transferOnly:true,wrongNetwork:true,tampered:4,replay:true}));
     } finally {
       await Promise.all(children.map(async child=>{
         if(child.exitCode===null&&child.signalCode===null){const exit=once(child,'close');child.kill();await exit}
