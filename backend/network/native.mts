@@ -1,3 +1,6 @@
+import type { Block, Proposal } from './protocol.mjs';
+interface Waiting { size:number; parts:Buffer[]; resolve(value:ReplicaReply):void; reject(error:Error):void }
+
 // The worker receives only public blocks. Signers, vault secrets and peer keys
 // stay in their original processes. A failed worker never disables the gate.
 import {spawn} from 'node:child_process';
@@ -31,8 +34,8 @@ export function nativeReader(pin:string,sources:number[],port:number) {
 export function nativeProcess(mode:'replica'|'rpc',pin:string,ports='',onFatal=()=>{}) {
   check(mode==='replica'||mode==='rpc','Unknown native mode');
   const child=startNative(mode,pin,ports);
-  let failure:Error|undefined, waiting, pending=0, tail=Promise.resolve();
-  const stop=(why)=>{
+  let failure:Error|undefined, waiting:Waiting|null|undefined, pending=0, tail=Promise.resolve();
+  const stop=(why:string)=>{
     if(failure)return;
     failure=new Error(why);
     if(waiting) waiting.reject(failure);
@@ -55,7 +58,7 @@ export function nativeProcess(mode:'replica'|'rpc',pin:string,ports='',onFatal=(
     try { row.resolve(JSON.parse(Buffer.concat(row.parts).toString('utf8'))); }
     catch { stop('Invalid native JSON'); }
   });
-  async function exchange(message){
+  async function exchange(message:unknown){
     if(failure)throw failure;
     check(pending<16,'Native request queue full');
     const frame=Buffer.from(JSON.stringify(message)+'\n');
@@ -74,20 +77,20 @@ export function nativeProcess(mode:'replica'|'rpc',pin:string,ports='',onFatal=(
   return {exchange,close:()=>stop('Native process closed')};
 }
 
-export async function nativeValidator(genesis,first,readBlock,tip,onFatal) {
+export async function nativeValidator(genesis:object,first:Block,readBlock:(height:number)=>Block,tip:Block,onFatal:()=>void) {
   const proc=nativeProcess('replica',first.hash,'',onFatal);
-  async function accept(request,expected){
+  async function accept(request:object,expected:Block){
     const r=await proc.exchange(request);
     check(r?.ok===true && r.genesis===first.hash && r.height===expected.height &&
       r.tip===expected.hash && r.stateRoot===expected.stateRoot,'Rust rejected certificate or state root');
   }
-  const commit=block=>accept({op:'commit',block},block);
+  const commit=(block:Block)=>accept({op:'commit',block},block);
   try{
     await accept({op:'init',state:genesis},first);
     for(let h=1;h<=tip.height;h++)await commit(readBlock(h));
     return {
       close:proc.close,commit,
-      async prepare(proposer,eligible,block,locks){
+      async prepare(proposer:number,eligible:number[],block:Proposal,locks?:number[]){
         const r=await proc.exchange({op:'prepare',proposer,eligible,block,locks});
         check(r?.ok===true && r.genesis===first.hash && r.tip===block.prevHash &&
           r.height===block.height-1 && r.candidate===block.hash &&

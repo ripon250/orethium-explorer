@@ -1,3 +1,18 @@
+import type {ReadNetwork,Send} from './http.mjs';
+import type {Block,Committee} from '../network/protocol.mjs';
+import type {Lineage} from '../network/operator-handoff.mjs';
+import type {DevState} from '../records.mjs';
+interface Metadata {keys:string[];genesis:DevState;lineage?:Lineage}
+interface Head {height:number;network:string;tip:string;connected?:boolean}
+interface Source {
+  request(path:string):Promise<Metadata>;
+  block(height:number):Promise<Block>;
+  status():Promise<Head>;
+}
+interface ReaderOptions {
+  net:ReadNetwork;status:()=>object;port:number;metadata:()=>object;lineage?:Lineage;extraPaths?:object;
+  extra?:(url:URL,response:import('node:http').ServerResponse,send:Send)=>boolean;
+}
 // Separate, unprivileged replica. No local operator token, validator keys or transaction submission.
 import {createServer} from 'node:http';
 import {recentPerformance} from './settlements.mjs';
@@ -15,16 +30,16 @@ import {specification} from './openapi.mjs';
 import {assert,body,slimBlock,securityHeaders,serveWeb} from './http.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
-export async function startReader({url='http://127.0.0.1:19748',pin=undefined,port=19749,pollMs=1500,source=undefined,fallbacks=[]}={}){
+export async function startReader({url='http://127.0.0.1:19748',pin=undefined,port=19749,pollMs=1500,source=undefined,fallbacks=[]}:{url?:string,pin?:string,port?:number,pollMs?:number,source?:Source & {planPin:string},fallbacks?:string[]}={}){
   assert(typeof pin==='string'&&/^[a-f0-9]{64}$/.test(pin),'Supply the independent genesis hash in OTH_GENESIS');
   assert(Number.isInteger(pollMs)&&pollMs>=250&&pollMs<=60000,'Invalid poll interval');
   assert(Array.isArray(fallbacks)&&fallbacks.length<=4&&new Set([url,...fallbacks]).size===fallbacks.length+1&&
     (!source||!fallbacks.length),'Use one to five distinct upstreams');
-  const sources=source?[source]:[url,...fallbacks].map(origin=>{
+  const sources:Source[]=source?[source]:[url,...fallbacks].map(origin=>{
     assert(origin!=='http://127.0.0.1:'+port,'Reader cannot monitor itself');
     return compactSource(origin);
   });
-  let enrollment,lastError;
+  let enrollment:(Metadata & {first:Block,group:Committee})|undefined,lastError:unknown;
   for(const peer of sources){
     try{
       const data=await peer.request('committee');
@@ -36,46 +51,46 @@ export async function startReader({url='http://127.0.0.1:19748',pin=undefined,po
   const {genesis,first}=enrollment;
   let {keys,group}=enrollment;
   const chain=[first];
-  let sourceIndex=null;
-  let state=genesis,connected=false,stopped=false,syncing,stream;
+  let sourceIndex:number|null=null;
+  let state=genesis,connected=false,stopped=false,syncing:Promise<void>|undefined,stream:Awaited<ReturnType<typeof listenReader>>;
   // A standalone operator supplies a separately pinned transition manifest.
   // Verify every block up to activation and independently check both quorums
   // before using the new keys for any certificate or exposing any history.
   const lineage=source?.planPin?enrollment.lineage:undefined;
-  const past=[];
+  const past:{last:number,group:Committee}[]=[];
   if(lineage){
     const {replayArchive}=await import('../network/operator-handoff.mjs');
-    const until=lineage.transitions.at(-1).proposal.previous.height;
+    const until=lineage.transitions.at(-1)!.proposal.previous!.height;
     assert(Number.isSafeInteger(until)&&until>0&&until<=10000,'Invalid handoff height');
     const blocks=[];let remaining=256*1024*1024;
     for(let h=1;h<=until;h++){
-      const block=await source.block(h);
+      const block=await source!.block(h);
       remaining-=Buffer.byteLength(JSON.stringify(block));
       assert(remaining>=0,'Handoff history exceeds the local replay bound');
       blocks.push(block);
     }
-    const view=replayArchive({...lineage,blocks},source.planPin);
+    const view=replayArchive({...lineage,blocks},source!.planPin);
     assert(view.first.hash===pin,'Unrelated operator history');
     state=view.state;group=view.keys;keys=state.validatorKeys;
-    for(const entry of state.pastCommittees) past.push({last:entry.lastHeight,group:committee(entry.keys)});
+    for(const entry of state.pastCommittees!) past.push({last:entry.lastHeight,group:committee(entry.keys)});
     chain.push(...blocks);
   }
   const started=Date.now();
   const net={
-    committeeAt:h=>past.find(e=>h<=e.last)?.group??group,
+    committeeAt:(h:number)=>past.find(e=>h<=e.last)?.group??group,
     state:()=>structuredClone(state),genesis:()=>structuredClone(genesis),publicKeys:()=>keys.slice(),
-    height:()=>state.height,tipHash:()=>chain.at(-1).hash,
-    account:a=>structuredClone(state.accounts[a]),
+    height:()=>state.height,tipHash:()=>chain.at(-1)!.hash,
+    account:(a:string)=>structuredClone(state.accounts[a]),
     blocks:()=>structuredClone(chain),
-    block:i=>structuredClone(Number.isSafeInteger(i)?chain[i]:chain.find(b=>b.hash===i)),
+    block:(i:number|string)=>structuredClone(Number.isSafeInteger(i)?chain[i as number]:chain.find(b=>b.hash===i)),
     performance:()=>recentPerformance(chain)
   };
   const integrations=integrationViews(net,{readOnly:true});
   const status=()=>({...integrations.query('oth_network'),version:'0.11.0',started,connected,sourceIndex,sourceCount:sources.length,
     validatorSuite:4,validators:[],treasury:state.treasury,supply:state.supply,issued:state.issued,
     recentPerformance:net.performance(),emission:emissionStatus(state,Math.max(Date.now(),state.timestamp))});
-  async function ingest(peer,head,index){
-    const pending=[];let next=state,parent=chain.at(-1);
+  async function ingest(peer:Source,head:Head,index:number){
+    const pending=[];let next=state,parent=chain.at(-1)!;
     for(let h=state.height+1;h<=head.height;h+=4){
       if(stopped)return;
       // Bounded prefetch only. Replay remains in strict parent order.
@@ -118,9 +133,9 @@ export async function startReader({url='http://127.0.0.1:19748',pin=undefined,po
     return syncing;
   }
   await sync();
-  stream=await listenReader({net,status,port,metadata:()=>({genesis,keys,...(lineage?{generation:past.length,pin:source.planPin}:{})}),lineage});
+  stream=await listenReader({net,status,port,metadata:()=>({genesis,keys,...(lineage?{generation:past.length,pin:source!.planPin}:{})}),lineage});
   const timer=setInterval(()=>sync().catch(()=>{}),pollMs).unref();
-  let closing;
+  let closing:Promise<void>|undefined;
   async function shutdown(){
     stopped=true;connected=false;sourceIndex=null;clearInterval(timer);
     await stream.close();await syncing?.catch(()=>{});
@@ -130,9 +145,9 @@ export async function startReader({url='http://127.0.0.1:19748',pin=undefined,po
 
 // Share exactly the same read-only boundary with persistent observers. The
 // caller supplies verified data, never a proxy to upstream RPC or a write hook.
-export async function listenReader({net,status,port,metadata,lineage=undefined,extra=undefined,extraPaths={}}){
+export async function listenReader({net,status,port,metadata,lineage=undefined,extra=undefined,extraPaths={}}:ReaderOptions){
   const integrations=integrationViews(net,{readOnly:true}),catalog=openCatalog(net,slimBlock);
-  let address;
+  let address!:string;
   const schema=structuredClone(specification);
   for(const [path,verbs] of Object.entries<{post?:object}>(schema.paths)){
     if(path.startsWith('/api/testnet/')||['/api/rehearsal','/api/session','/api/snapshot','/api/drill','/api/benchmark','/api/community','/api/downloads','/api/downloads/{id}'].includes(path)||(verbs.post&&path!=='/api/rpc'))delete schema.paths[path];
@@ -143,11 +158,11 @@ export async function listenReader({net,status,port,metadata,lineage=undefined,e
   schema.info.title='Orethium verified read-only replica';
   const server=createServer({headersTimeout:15000,requestTimeout:30000},async(req,res)=>{
     securityHeaders(res);
-    const send=(code,v?)=>{res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(v===undefined?undefined:JSON.stringify(v))};
+    const send=(code:number,v?:unknown)=>{res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(v===undefined?undefined:JSON.stringify(v))};
     try{
       if(req.headers.host!==address||(req.headers.origin&&req.headers.origin!=='http://'+address)||
         (req.headers['sec-fetch-site']==='cross-site'&&req.headers['sec-fetch-mode']!=='navigate'))return send(403,{error:'Loopback only'});
-      const u=new URL(req.url,'http://'+address),path=u.pathname;
+      const u=new URL(req.url!,'http://'+address),path=u.pathname;
       if(req.method==='POST'&&path==='/api/rpc'){
         let input;
         try{input=await body(req,true,65536)}catch{return send(200,{error:{code:-32700,message:'Parse error'},id:null,jsonrpc:'2.0'})}

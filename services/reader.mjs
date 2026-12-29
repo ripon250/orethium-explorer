@@ -62,12 +62,12 @@ export async function startReader({url='http://127.0.0.1:19748',pin=undefined,po
   }
   const started=Date.now();
   const net={
-    committeeAt:h=>past.find(e=>h<=e.last)?.group??group,
+    committeeAt:(h)=>past.find(e=>h<=e.last)?.group??group,
     state:()=>structuredClone(state),genesis:()=>structuredClone(genesis),publicKeys:()=>keys.slice(),
     height:()=>state.height,tipHash:()=>chain.at(-1).hash,
-    account:a=>structuredClone(state.accounts[a]),
+    account:(a)=>structuredClone(state.accounts[a]),
     blocks:()=>structuredClone(chain),
-    block:i=>structuredClone(Number.isSafeInteger(i)?chain[i]:chain.find(b=>b.hash===i)),
+    block:(i)=>structuredClone(Number.isSafeInteger(i)?chain[i]:chain.find(b=>b.hash===i)),
     performance:()=>recentPerformance(chain)
   };
   const integrations=integrationViews(net,{readOnly:true});
