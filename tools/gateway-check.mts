@@ -1,0 +1,74 @@
+// Disposable, supervised four- and seven-seat Devnets. No personal keys or ledgers.
+import assert from 'node:assert/strict';
+import {spawn,type ChildProcessWithoutNullStreams} from 'node:child_process';
+import {randomBytes,randomInt} from 'node:crypto';
+import {mkdtempDisposableSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {once} from 'node:events';
+import {executable,verifyRuntime} from '../network/runtime.mts';
+import {startNative,fundOnce} from './devnet.mts';
+import {NativeGateway,NativeReader} from '../sdk/native.ts';
+import {generateFastWallet,signTransfers04} from '../sdk/index.mjs';
+
+async function check(seats:number){
+  const temp=mkdtempDisposableSync(join(tmpdir(),'oth-relay-'));
+  try {
+    const home=join(temp.path,'private'),password=randomBytes(32).toString('hex'),base=randomInt(24000,40000);
+    process.env.OTH_SEATS=String(seats);
+    process.env.OTH_PEER_PORT=String(base);
+    const server=await startNative({home,seats,base,password});
+    const {genesis,rpcPort,network}=server.enrollment;
+    const children:ChildProcessWithoutNullStreams[]=[];
+    async function listen(mode:string){
+      verifyRuntime();
+      const child=spawn(executable,[mode,genesis,[rpcPort,rpcPort+1].join(','),'0','--supervised'],{windowsHide:true});
+      children.push(child);
+      const [data]=await once(child.stdout,'data',{signal:AbortSignal.timeout(30000)});
+      const hello=JSON.parse(data.toString());
+      assert.equal(hello.genesis,genesis);
+      assert.equal(Boolean(hello.writable),mode==='gateway');
+      return Number(hello.port);
+    }
+    const rpc=(port:number,method:string,params:unknown[])=>fetch('http://127.0.0.1:'+port+'/rpc',{
+      headers:{'content-type':'application/json'},method:'POST',redirect:'error',signal:AbortSignal.timeout(65000),
+      body:JSON.stringify({jsonrpc:'2.0',id:5,method,params})});
+    try {
+      const sender=generateFastWallet(),to=generateFastWallet().address;
+      fundOnce(home,sender.address,'1',password);
+      const port=await listen('gateway'),readerPort=await listen('reader');
+      const gw=new NativeGateway(genesis,port), reader=new NativeReader(genesis,readerPort);
+      const before=await gw.head();
+      assert.equal(before.network,network);
+      const write='oth_submitVerified';
+      const rows=await signTransfers04(sender,network,1,Array.from({length:32},()=>({to,amount:1000})));
+      assert.equal((await rpc(readerPort,write,[before.tip,'x'.repeat(2100)])).status,413);
+      assert.equal((await (await rpc(readerPort,write,[])).json()).error.code,-32601);
+      assert.equal((await (await rpc(port,write,[genesis,rows])).json()).error.code,-32003);
+      const wrong=await signTransfers04(sender,'7'.repeat(64),1,[{to,amount:1}]);
+      assert.equal((await (await rpc(port,write,[before.tip,wrong])).json()).error.code,-32004);
+      for(const index of [1,3301,3310,38973]){
+        const bytes=Buffer.from(rows[0].signature,'base64');
+        assert(index<bytes.length);
+        bytes[index]^=1;
+        const changed={...rows[0],signature:bytes.toString('base64')};
+        assert.equal((await (await rpc(port,write,[before.tip,[changed]])).json()).error.code,-32004);
+      }
+      assert.deepEqual(await reader.head(),before);
+      const result=await gw.submitVerified(before,rows);
+      assert.deepEqual(result.ids,rows.map(tx=>tx.id));
+      assert.equal((await reader.account(to)).account.balance,32000);
+      assert.equal((await reader.receiptSummary(result.ids[31])).status,'finalized');
+      await assert.rejects(gw.submitVerified(before,rows),/Stale/);
+      assert.equal((await (await rpc(port,write,[result.head.tip,rows])).json()).error.code,-32004);
+      for(let i=0;i<seats;i++)assert.equal((await new NativeReader(genesis,rpcPort+i).head()).tip,result.head.tip);
+      console.log(JSON.stringify({seats,verified:rows.length,height:result.head.height,readOnly:true,wrongNetwork:true,tampered:4,replay:true}));
+    } finally {
+      await Promise.all(children.map(async child=>{
+        if(child.exitCode===null&&child.signalCode===null){const exit=once(child,'close');child.kill();await exit}
+      }));
+      await server.close();
+    }
+  } finally {temp.remove()}
+}
+for (const count of [4,7]) await check(count);

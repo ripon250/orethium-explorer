@@ -5,7 +5,7 @@ import {check} from '../network/protocol.mjs';
 
 const maxBytes=256*1024*1024;
 async function loadSnapshot(file){
-  const decode=bytes=>JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(bytes));
+  const decode=(bytes)=>JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(bytes));
   if(!/^https?:\/\//i.test(file)){
     const stat=statSync(file);
     check(stat.isFile()&&stat.size<=maxBytes,'Use a snapshot file up to 256 MiB');

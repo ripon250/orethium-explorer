@@ -56,12 +56,12 @@ try{
   p.setDefaultTimeout(8000);
   p.on('pageerror',e=>errors.push(e.message));
   p.on('request',r=>{if(/^https?:/.test(r.url())&&!r.url().startsWith(app.url+'/'))errors.push('Unexpected external request')});
-  const L=q=>p.locator(q).first();
-  const visit=async path=>{await p.goto(app.url+'/explorer'+path);await L('.ex-root h1').waitFor()};
-  const shot=async name=>{
+  const L=(q)=>p.locator(q).first();
+  const visit=async (path)=>{await p.goto(app.url+'/explorer'+path);await L('.ex-root h1').waitFor()};
+  const shot=async (name)=>{
     if(process.env.OTH_QA_OUT)await p.screenshot({path:join(process.env.OTH_QA_OUT,'Explorer-'+name+'.png'),animations:'disabled'});
   };
-  const layouts=async name=>{
+  const layouts=async (name)=>{
     await p.evaluate(()=>document.fonts.ready);
     for(const width of widths){
       await p.setViewportSize({width,height:width===390?1130:1000});
