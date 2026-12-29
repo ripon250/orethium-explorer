@@ -1,3 +1,4 @@
+import {fixtureValue} from './fixture.mjs';
 import {readFileSync,statSync,writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {openMirror,startMirror,verifyCommunitySnapshot} from '../services/mirror.mjs';
@@ -21,7 +22,7 @@ async function loadSnapshot(file){
   }
   let length=0;
   const chunks=[];
-  for await(const chunk of response.body){
+  for await(const chunk of fixtureValue(response.body)){
     length+=chunk.length;
     check(length<=maxBytes,'Snapshot exceeds 256 MiB');
     chunks.push(chunk);
@@ -34,9 +35,9 @@ async function main(){
   check(['serve','sync','status','import','verify','export'].includes(action)&&
     !extra.length&&!!file===['import','verify','export'].includes(action),
     'Use serve, sync, status, import FILE_OR_URL, verify FILE_OR_URL or export NEW_FILE');
-  const pin=process.env.OTH_GENESIS;
+  const pin=process.env.OTH_GENESIS??'';
   check(pin&&/^[a-f0-9]{64}$/.test(pin),'Set OTH_GENESIS to the independently obtained genesis hash');
-  const print=record=>console.log(JSON.stringify(record,null,2));
+  const print=(record)=>console.log(JSON.stringify(record,null,2));
   if(action==='verify')return print(verifyCommunitySnapshot(await loadSnapshot(file),pin));
   const sources=process.env.OTH_MIRROR_SOURCES?.trim().split(',').map(item=>{
     const [origin,planPin,...extra]=item.trim().split('#');

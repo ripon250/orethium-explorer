@@ -59,6 +59,14 @@ async function check(seats:number){
       assert.deepEqual(result.ids,rows.map(tx=>tx.id));
       assert.equal((await reader.account(to)).account.balance,32000);
       assert.equal((await reader.receiptSummary(result.ids[31])).status,'finalized');
+      const reordered=result.ids.slice(0,28).reverse();
+      const receipts=await reader.reconcileTransfers(reordered);
+      assert.equal(receipts.head.tip,result.head.tip);
+      assert.deepEqual(receipts.receipts.map(item=>item.summary?.id),reordered);
+      const reconcile='oth_reconcileTransfers';
+      for(const ids of [[],[result.ids[0],result.ids[0]],['invalid'],[null]]){
+        assert.equal((await (await rpc(readerPort,reconcile,[ids])).json()).error.code,-32602);
+      }
       await assert.rejects(gw.submitVerified(before,rows),/Stale/);
       assert.equal((await (await rpc(port,write,[result.head.tip,rows])).json()).error.code,-32004);
       for(let i=0;i<seats;i++)assert.equal((await new NativeReader(genesis,rpcPort+i).head()).tip,result.head.tip);
@@ -72,3 +80,4 @@ async function check(seats:number){
   } finally {temp.remove()}
 }
 for (const count of [4,7]) await check(count);
+await import('./cluster-check.mts');

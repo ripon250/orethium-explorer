@@ -1,3 +1,4 @@
+import {fixtureValue} from './fixture.mjs';
 // Disposable QA only. No saved wallets, public endpoints or existing node required.
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
@@ -55,17 +56,17 @@ try{
   p=await browser.newPage({viewport:{width:1440,height:1000},reducedMotion:'reduce'});
   p.setDefaultTimeout(8000);
   p.on('pageerror',e=>errors.push(e.message));
-  p.on('request',r=>{if(/^https?:/.test(r.url())&&!r.url().startsWith(app.url+'/'))errors.push('Unexpected external request')});
-  const L=(q)=>p.locator(q).first();
-  const visit=async (path)=>{await p.goto(app.url+'/explorer'+path);await L('.ex-root h1').waitFor()};
+  p.on('request',r=>{if(/^https?:/.test(r.url())&&!r.url().startsWith(fixtureValue(app).url+'/'))errors.push('Unexpected external request')});
+  const L=(q)=>fixtureValue(p).locator(q).first();
+  const visit=async (path)=>{await fixtureValue(p).goto(fixtureValue(app).url+'/explorer'+path);await L('.ex-root h1').waitFor()};
   const shot=async (name)=>{
-    if(process.env.OTH_QA_OUT)await p.screenshot({path:join(process.env.OTH_QA_OUT,'Explorer-'+name+'.png'),animations:'disabled'});
+    if(process.env.OTH_QA_OUT)await fixtureValue(p).screenshot({path:join(process.env.OTH_QA_OUT,'Explorer-'+name+'.png'),animations:'disabled'});
   };
   const layouts=async (name)=>{
-    await p.evaluate(()=>document.fonts.ready);
+    await fixtureValue(p).evaluate(()=>document.fonts.ready);
     for(const width of widths){
-      await p.setViewportSize({width,height:width===390?1130:1000});
-      const overflow=await p.evaluate(()=>[...document.querySelectorAll('.ex-root,.ex-card,.ex-table,.ex-header,.ex-tools,.ex-pager')].filter(el=>el.scrollWidth>el.clientWidth+2).map(el=>[el.className,el.scrollWidth-el.clientWidth]));
+      await fixtureValue(p).setViewportSize({width,height:width===390?1130:1000});
+      const overflow=await fixtureValue(p).evaluate(()=>[...document.querySelectorAll('.ex-root,.ex-card,.ex-table,.ex-header,.ex-tools,.ex-pager')].filter(el=>el.scrollWidth>el.clientWidth+2).map(el=>[el.className,el.scrollWidth-el.clientWidth]));
       if(overflow.length)errors.push({name,width,overflow});
       if(['overview','rankings','token','holders'].includes(name)&&[390,1440].includes(width))await shot(name+'-'+width);
       checks++;
