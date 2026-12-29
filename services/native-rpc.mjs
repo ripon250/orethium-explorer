@@ -1,50 +1,42 @@
-// HTTP framing only. The native process owns source selection, synchronization,
-// transaction execution, quorum validation, account and supply queries.
-import {createServer} from 'node:http';
-import {nativeProcess} from '../network/native.mjs';
+// Supervise a digest-pinned Rust reader. No request body or unverified
+// account data passes through this process.
+import {nativeReader} from '../network/native.mjs';
+
 
 export async function startNativeRpc({pin,sources,port=19779}) {
   if(!Number.isInteger(port)||port<0||port>65535||!Array.isArray(sources)||
     sources.length<1||sources.length>4||new Set(sources).size!==sources.length||
     !sources.every(p=>Number.isInteger(p)&&p>0&&p<=65535&&p!==port))throw Error('Invalid native RPC ports');
-  const rpc=nativeProcess('rpc',pin,sources.join(','));
-  const server=createServer({maxHeaderSize:4096,requestTimeout:10000,headersTimeout:5000},async(req,res)=>{
-    const reply=(status,row)=>{
-      res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store',
-        'X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'",Connection:'close'});
-      res.end(JSON.stringify(row));
-    };
-    if(req.headers.host!=='127.0.0.1:'+req.socket.localPort||req.headers.origin!==undefined||
-      req.headers['sec-fetch-site']==='cross-site')return reply(403,{error:'Local clients only'});
-    if(req.method!=='POST'||req.url!=='/rpc')return reply(404,{error:'Use POST /rpc'});
-    if(!/^application\/json(?:; *charset=utf-8)?$/i.test(req.headers['content-type']??''))return reply(415,{error:'JSON required'});
-    if(!req.headers['content-length']||Number(req.headers['content-length'])>2047)return reply(413,{error:'Request too large or unframed'});
-    try{
-      const chunks=[];
-      for await(const chunk of req)chunks.push(chunk);
-      const data=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));
-      if(!Number.isInteger(data?.id)||data.id<0||data.id>4294967295||Buffer.byteLength(JSON.stringify(data))>2047)
-        return reply(400,{error:'Invalid request'});
-      const output=await rpc.exchange(data);
-      if(output?.jsonrpc!=='2.0'||(output.id!==data.id&&output.id!==null))throw Error('Unexpected response');
-      reply(200,output);
-    }catch(error){
-      if(!res.headersSent)reply(error instanceof SyntaxError?400:503,{error:'Request failed'});
+  const child=nativeReader(pin,sources,port);
+  return new Promise((resolve,reject)=>{
+    let line='';
+    let stopping=false;
+    const closed=new Promise(done=>child.once('exit',()=>done(stopping)));
+    const deadline=setTimeout(()=>fail(),60000);
+    function close() {
+      stopping=true;
+      clearTimeout(deadline);
+      if(child.exitCode===null&&!child.killed)child.kill();
     }
-  });
-  server.maxConnections=16;
-  server.setTimeout(75000);
-  try{
-    const health=await rpc.exchange({id:0,jsonrpc:'2.0',method:'oth_getHead'});
-    if(health?.result?.head?.genesis!==pin)throw Error('Rust could not verify the requested chain');
-    await new Promise((resolve,reject)=>{
-      server.once('error',reject);
-      server.listen(port,'127.0.0.1',()=>{server.off('error',reject);resolve(undefined)});
+    function fail() {
+      close();
+      reject(Error('Rust reader unavailable or unexpected enrollment'));
+    }
+    child.once('error',fail);
+    child.once('exit',fail);
+    child.stdin.once('error',fail);
+    child.stdout.once('error',fail);
+    child.stdout.on('data',(chunk)=>{
+      line+=chunk.toString('utf8');
+      if(line.length>256)return fail();
+      if(!line.includes('\n'))return;
+      try{
+        const row=JSON.parse(line);
+        if(row?.genesis!==pin||!Number.isInteger(row.port)||row.port<1||row.port>65535||
+          (port!==0&&port!==row.port)||sources.includes(row.port))return fail();
+        clearTimeout(deadline);
+        resolve({url:'http://127.0.0.1:'+row.port+'/rpc',ws:'ws://127.0.0.1:'+row.port+'/ws',close,closed});
+      }catch{fail()}
     });
-    const address=server.address();
-    if(!address||typeof address==='string')throw Error('Expected loopback address');
-    return {url:'http://127.0.0.1:'+address.port+'/rpc',close(){
-      rpc.close();server.close();server.closeAllConnections();
-    }};
-  }catch(e){server.close();rpc.close();throw e}
+  });
 }
